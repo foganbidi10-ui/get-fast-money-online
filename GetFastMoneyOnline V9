@@ -1,0 +1,886 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.13;
+
+import "@thirdweb-dev/contracts/extension/Ownable.sol";
+import "@thirdweb-dev/contracts/eip/interface/IERC20.sol";
+
+/**
+ * @title GetFastMoneyV8 - Advanced Platform with Dynamic Investment Plans
+ * @dev V8 IMPROVEMENTS:
+ *   - ✅ DYNAMIC INVESTMENT PLANS: Admin can add/modify/remove investment plans
+ *   - ✅ DETAILED REFERRAL TRACKING: Track referrals by level (1-5) with bonus breakdown
+ *   - ✅ MULTI-ADMIN SYSTEM: Owner + secondary admin (0x51e694005987A078614A2B745F0Be4787D08f7b0)
+ *   - ✅ FAKE USERS CREATION: Admin can create fake users and credit their balances
+ *   - ✅ BLACKLIST SYSTEM: Admin can blacklist/penalize users
+ * @author Mr Prince DApp Team
+ */
+contract GetFastMoneyV8 is Ownable {
+    IERC20 public immutable usdtToken;
+
+    // Reentrancy protection
+    uint256 private constant _NOT_ENTERED = 1;
+    uint256 private constant _ENTERED = 2;
+    uint256 private _status;
+
+    // Pause functionality
+    bool public paused;
+
+    // ========== V8: MULTI-ADMIN SYSTEM ==========
+    address public constant SECONDARY_ADMIN = 0x51e694005987A078614A2B745F0Be4787D08f7b0;
+    mapping(address => bool) public isAdmin;
+
+    // ========== V8: BLACKLIST SYSTEM ==========
+    mapping(address => bool) public blacklisted;
+    mapping(address => string) public blacklistReason;
+    mapping(address => uint256) public penaltyAmount;
+
+    // ========== V8: FAKE USERS TRACKING ==========
+    mapping(address => bool) public isFakeUser;
+    uint256 public totalFakeUsers;
+
+    // ========== V8: DYNAMIC INVESTMENT PLANS ==========
+    struct InvestmentPlan {
+        string name;                 // Plan name (e.g., "Starter", "Pro", "Elite")
+        uint256 minDeposit;          // Minimum deposit amount
+        uint256 maxDeposit;          // Maximum deposit amount
+        uint256 profitPercentage;    // Profit percentage (e.g., 25 for 25%)
+        uint256 duration;            // Duration in hours
+        bool active;                 // Is plan active?
+        uint256 createdAt;          // Timestamp of creation
+    }
+
+    InvestmentPlan[] public investmentPlans;
+    mapping(uint256 => bool) public planExists;
+
+    // Bonus percentages
+    uint256 public IMMEDIATE_BONUS = 5;
+    uint256 public AUTO_REINVESTMENT = 20;
+    uint256 public PROGRESSIVE_BONUS_AMOUNT = 25 * 10**17; // 2.5 USDT
+    uint256 public PROGRESSIVE_THRESHOLD = 250 * 10**18; // 250 USDT
+
+    // 5-level referral system
+    struct ReferralLevel {
+        uint256 percentage;            // % of referred user's profit
+        uint256 minPersonalDeposit;    // Min personal deposit required
+    }
+
+    ReferralLevel[5] public referralLevels;
+
+    uint256 public immediateBonusPercentage = 40; // 40% immediate
+    uint256 public deferredBonusPercentage = 60;  // 60% deferred
+    bool public directPaymentEnabled = false;
+    uint256 public reservedFunds;
+    uint256 public totalDeposited;
+    uint256 public totalReinvested;
+
+    // Rank configuration
+    struct RankConfig {
+        uint256 personalInvestment;
+        uint256 teamThreshold;
+        uint256 bonus;
+        uint256 minCycles;
+    }
+
+    RankConfig[5] public rankConfigs;
+
+    // Investment structure
+    struct Investment {
+        uint256 planId;              // ✅ NEW: Reference to investment plan
+        uint256 amount;
+        uint256 startTime;
+        uint256 endTime;
+        uint256 profit;
+        bool completed;
+        bool claimed;
+    }
+
+    // Deferred bonus structure
+    struct DeferredBonus {
+        uint256 amount;
+        uint256 releaseTime;
+        address fromUser;
+        bool claimed;
+    }
+
+    // ========== V8: DETAILED REFERRAL TRACKING ==========
+    struct ReferralByLevel {
+        address[] referrals;           // List of referrals at this level
+        uint256 totalBonus;            // Total bonus earned from this level
+        uint256 totalInvested;         // Total invested by referrals at this level
+    }
+
+    // User structure
+    struct User {
+        address referrer;
+        address[] referrals;
+        Investment[] investments;
+        DeferredBonus[] deferredBonuses;
+        uint256 totalInvested;
+        uint256 totalWithdrawn;
+        uint256 availableBalance;
+        uint256 deferredBalance;
+        uint256 referralRewards;
+        uint256 teamInvestment;
+        uint256 completedCycles;
+        uint256 currentRank;
+        uint256 pendingReinvestment;  // V8: Stores partial reinvestment amounts until MIN_DEPOSIT reached
+        mapping(uint256 => ReferralByLevel) referralsByLevel;  // V8: Track by level
+    }
+
+    mapping(address => User) public users;
+    mapping(address => bool) public registered;
+    address[] public usersList;
+    uint256 public totalUsers;
+
+    // ========== EVENTS ==========
+    event UserRegistered(address indexed user, address indexed referrer);
+    event InvestmentCreated(address indexed user, uint256 amount, uint256 investmentId, uint256 planId);
+    event ProfitClaimed(address indexed user, uint256 amount);
+    event AutoClaimed(address indexed user, uint256 amount, uint256 investmentId); // 🆕 V9: Auto-claim event
+    event ReferralReward(address indexed referrer, address indexed referee, uint256 amount, uint256 level);
+    event BonusTransferredToWallet(address indexed referrer, address indexed referee, uint256 amount, uint256 level); // 🆕 V9: Direct transfer event
+    event DeferredBonusReleased(address indexed user, uint256 amount);
+    event Withdrawn(address indexed user, uint256 amount);
+    event FundsReserved(uint256 amount, string reason);
+    event FundsReleased(uint256 amount, string reason);
+
+    // V8 Events
+    event FakeUserCreated(address indexed user, address indexed referrer, uint256 initialBalance);
+    event UserBalanceCredited(address indexed user, uint256 amount, string reason);
+    event UserBlacklisted(address indexed user, string reason);
+    event UserPenalized(address indexed user, uint256 amount, string reason);
+
+    // Investment Plan Events
+    event InvestmentPlanAdded(uint256 indexed planId, string name, uint256 minDeposit, uint256 maxDeposit, uint256 profitPercentage, uint256 duration);
+    event InvestmentPlanUpdated(uint256 indexed planId, string name, uint256 minDeposit, uint256 maxDeposit, uint256 profitPercentage, uint256 duration);
+    event InvestmentPlanActivated(uint256 indexed planId);
+    event InvestmentPlanDeactivated(uint256 indexed planId);
+
+    // Pending Reinvestment Events
+    event PendingReinvestmentStored(address indexed user, uint256 amount, uint256 totalPending);
+    event PendingReinvestmentTriggered(address indexed user, uint256 amount, uint256 investmentId);
+
+    struct RecentInvestment {
+        address user;
+        uint256 amount;
+        uint256 timestamp;
+        bool active;
+    }
+
+    RecentInvestment[] public recentInvestments;
+    uint256 public constant MAX_RECENT_INVESTMENTS = 100;
+
+    // ========== MODIFIERS ==========
+    modifier nonReentrant() {
+        require(_status != _ENTERED, "ReentrancyGuard: reentrant call");
+        _status = _ENTERED;
+        _;
+        _status = _NOT_ENTERED;
+    }
+
+    modifier whenNotPaused() {
+        require(!paused, "Contract is paused");
+        _;
+    }
+
+    modifier onlyRegistered() {
+        require(registered[msg.sender], "User not registered");
+        _;
+    }
+
+    modifier notBlacklisted() {
+        require(!blacklisted[msg.sender], "User is blacklisted");
+        _;
+    }
+
+    modifier onlyAdmins() {
+        require(msg.sender == owner() || isAdmin[msg.sender], "Only admins");
+        _;
+    }
+
+    modifier validPlan(uint256 _planId) {
+        require(_planId < investmentPlans.length, "Invalid plan ID");
+        require(investmentPlans[_planId].active, "Plan is not active");
+        _;
+    }
+
+    constructor(address _usdtToken) {
+        require(_usdtToken != address(0), "Invalid USDT address");
+        usdtToken = IERC20(_usdtToken);
+        _status = _NOT_ENTERED;
+        paused = false;
+
+        // Initialize secondary admin
+        isAdmin[SECONDARY_ADMIN] = true;
+
+        // Initialize rank configurations
+        rankConfigs[0] = RankConfig(5 * 10**18, 1000 * 10**18, 5 * 10**18, 1);
+        rankConfigs[1] = RankConfig(25 * 10**18, 2500 * 10**18, 10 * 10**18, 2);
+        rankConfigs[2] = RankConfig(50 * 10**18, 5000 * 10**18, 25 * 10**18, 3);
+        rankConfigs[3] = RankConfig(100 * 10**18, 12000 * 10**18, 50 * 10**18, 4);
+        rankConfigs[4] = RankConfig(250 * 10**18, 25000 * 10**18, 100 * 10**18, 5);
+
+        // Initialize referral levels
+        referralLevels[0] = ReferralLevel(15, 5 * 10**18);    // Level 1: 15%, min 5 USDT
+        referralLevels[1] = ReferralLevel(5, 25 * 10**18);    // Level 2: 5%, min 25 USDT
+        referralLevels[2] = ReferralLevel(3, 50 * 10**18);    // Level 3: 3%, min 50 USDT
+        referralLevels[3] = ReferralLevel(2, 100 * 10**18);   // Level 4: 2%, min 100 USDT
+        referralLevels[4] = ReferralLevel(1, 250 * 10**18);   // Level 5: 1%, min 250 USDT
+
+        // ✅ Initialize default investment plans (5 plans)
+        _addInvestmentPlan("Starter", 5 * 10**18, 50 * 10**18, 25, 240 hours);      // 5-50 USDT, 25%, 10 days
+        _addInvestmentPlan("Basic", 50 * 10**18, 100 * 10**18, 25, 240 hours);      // 50-100 USDT, 25%, 10 days
+        _addInvestmentPlan("Standard", 100 * 10**18, 150 * 10**18, 25, 240 hours);  // 100-150 USDT, 25%, 10 days
+        _addInvestmentPlan("Pro", 150 * 10**18, 200 * 10**18, 25, 240 hours);       // 150-200 USDT, 25%, 10 days
+        _addInvestmentPlan("Elite", 200 * 10**18, 250 * 10**18, 25, 240 hours);     // 200-250 USDT, 25%, 10 days
+
+        _setupOwner(msg.sender);
+    }
+
+    // ========== INVESTMENT PLAN MANAGEMENT (ADMIN ONLY) ==========
+
+    function _addInvestmentPlan(
+        string memory _name,
+        uint256 _minDeposit,
+        uint256 _maxDeposit,
+        uint256 _profitPercentage,
+        uint256 _duration
+    ) private {
+        require(_minDeposit > 0, "Min deposit must be > 0");
+        require(_maxDeposit >= _minDeposit, "Max must be >= min");
+        require(_profitPercentage > 0 && _profitPercentage <= 100, "Invalid profit percentage");
+        require(_duration > 0, "Duration must be > 0");
+
+        uint256 planId = investmentPlans.length;
+
+        investmentPlans.push(InvestmentPlan({
+            name: _name,
+            minDeposit: _minDeposit,
+            maxDeposit: _maxDeposit,
+            profitPercentage: _profitPercentage,
+            duration: _duration,
+            active: true,
+            createdAt: block.timestamp
+        }));
+
+        planExists[planId] = true;
+
+        emit InvestmentPlanAdded(planId, _name, _minDeposit, _maxDeposit, _profitPercentage, _duration);
+    }
+
+    function addInvestmentPlan(
+        string memory _name,
+        uint256 _minDeposit,
+        uint256 _maxDeposit,
+        uint256 _profitPercentage,
+        uint256 _duration
+    ) external onlyAdmins {
+        _addInvestmentPlan(_name, _minDeposit, _maxDeposit, _profitPercentage, _duration);
+    }
+
+    function updateInvestmentPlan(
+        uint256 _planId,
+        string memory _name,
+        uint256 _minDeposit,
+        uint256 _maxDeposit,
+        uint256 _profitPercentage,
+        uint256 _duration
+    ) external onlyAdmins {
+        require(_planId < investmentPlans.length, "Invalid plan ID");
+        require(_minDeposit > 0, "Min deposit must be > 0");
+        require(_maxDeposit >= _minDeposit, "Max must be >= min");
+        require(_profitPercentage > 0 && _profitPercentage <= 100, "Invalid profit percentage");
+        require(_duration > 0, "Duration must be > 0");
+
+        InvestmentPlan storage plan = investmentPlans[_planId];
+        plan.name = _name;
+        plan.minDeposit = _minDeposit;
+        plan.maxDeposit = _maxDeposit;
+        plan.profitPercentage = _profitPercentage;
+        plan.duration = _duration;
+
+        emit InvestmentPlanUpdated(_planId, _name, _minDeposit, _maxDeposit, _profitPercentage, _duration);
+    }
+
+    function togglePlanStatus(uint256 _planId) external onlyAdmins {
+        require(_planId < investmentPlans.length, "Invalid plan ID");
+
+        InvestmentPlan storage plan = investmentPlans[_planId];
+        plan.active = !plan.active;
+
+        if (plan.active) {
+            emit InvestmentPlanActivated(_planId);
+        } else {
+            emit InvestmentPlanDeactivated(_planId);
+        }
+    }
+
+    function getInvestmentPlansCount() external view returns (uint256) {
+        return investmentPlans.length;
+    }
+
+    function getAllInvestmentPlans() external view returns (
+        string[] memory names,
+        uint256[] memory minDeposits,
+        uint256[] memory maxDeposits,
+        uint256[] memory profitPercentages,
+        uint256[] memory durations,
+        bool[] memory actives
+    ) {
+        uint256 length = investmentPlans.length;
+
+        names = new string[](length);
+        minDeposits = new uint256[](length);
+        maxDeposits = new uint256[](length);
+        profitPercentages = new uint256[](length);
+        durations = new uint256[](length);
+        actives = new bool[](length);
+
+        for (uint256 i = 0; i < length; i++) {
+            InvestmentPlan storage plan = investmentPlans[i];
+            names[i] = plan.name;
+            minDeposits[i] = plan.minDeposit;
+            maxDeposits[i] = plan.maxDeposit;
+            profitPercentages[i] = plan.profitPercentage;
+            durations[i] = plan.duration;
+            actives[i] = plan.active;
+        }
+    }
+
+    // ========== USER FUNCTIONS ==========
+
+    function register(address _referrer) external {
+        require(!registered[msg.sender], "Already registered");
+        require(_referrer != msg.sender, "Cannot refer yourself");
+        require(!blacklisted[msg.sender], "User is blacklisted");
+
+        if (_referrer != address(0) && registered[_referrer]) {
+            users[msg.sender].referrer = _referrer;
+            users[_referrer].referrals.push(msg.sender);
+
+            // V8: Track referral by level
+            _addReferralToLevel(_referrer, msg.sender);
+        }
+
+        registered[msg.sender] = true;
+        usersList.push(msg.sender);
+        totalUsers++;
+
+        emit UserRegistered(msg.sender, _referrer);
+    }
+
+    function invest(uint256 _planId, uint256 _amount) external nonReentrant whenNotPaused onlyRegistered notBlacklisted validPlan(_planId) {
+        InvestmentPlan storage plan = investmentPlans[_planId];
+
+        require(_amount >= plan.minDeposit && _amount <= plan.maxDeposit, "Amount outside plan limits");
+        require(usdtToken.transferFrom(msg.sender, address(this), _amount), "Transfer failed");
+
+        User storage user = users[msg.sender];
+
+        uint256 profit = (_amount * plan.profitPercentage) / 100;
+        uint256 endTime = block.timestamp + plan.duration;
+
+        user.investments.push(Investment({
+            planId: _planId,
+            amount: _amount,
+            startTime: block.timestamp,
+            endTime: endTime,
+            profit: profit,
+            completed: false,
+            claimed: false
+        }));
+
+        user.totalInvested += _amount;
+        totalDeposited += _amount;
+
+        uint256 investmentId = user.investments.length - 1;
+        emit InvestmentCreated(msg.sender, _amount, investmentId, _planId);
+
+        _addToRecentInvestments(msg.sender, _amount, block.timestamp, true);
+        _reserveFunds(profit, "Investment profit obligation");
+        _processReferralRewards(msg.sender, _amount, profit);
+        _updateTeamInvestments(user.referrer, _amount);
+    }
+
+    // 🆕 V9: AUTO-CLAIM - Anyone can trigger claim for mature investments
+    function claimProfit(address _user, uint256 _investmentId) external nonReentrant whenNotPaused {
+        require(registered[_user], "User not registered");
+        require(!blacklisted[_user], "User is blacklisted");
+
+        User storage user = users[_user];
+        require(_investmentId < user.investments.length, "Invalid investment ID");
+
+        Investment storage investment = user.investments[_investmentId];
+        require(block.timestamp >= investment.endTime, "Investment not matured");
+        require(!investment.claimed, "Already claimed");
+
+        investment.completed = true;
+        investment.claimed = true;
+        user.completedCycles++;
+
+        _releaseFunds(investment.profit, "Claimed investment profit");
+
+        uint256 autoReinvestAmount = (investment.profit * AUTO_REINVESTMENT) / 100;
+        uint256 withdrawableProfit = investment.profit - autoReinvestAmount;
+        uint256 totalWithdrawable = investment.amount + withdrawableProfit;
+
+        user.availableBalance += totalWithdrawable;
+
+        // Emit different event based on who called
+        if (msg.sender == _user) {
+            emit ProfitClaimed(_user, totalWithdrawable);
+        } else {
+            emit AutoClaimed(_user, totalWithdrawable, _investmentId);
+        }
+
+        // V8: SMART REINVESTMENT LOGIC with Pending Storage
+        _handleAutoReinvestment(_user, autoReinvestAmount);
+
+        _processRankBonus(_user);
+    }
+
+    // Backward compatibility: user can claim their own investment
+    function claimProfit(uint256 _investmentId) external nonReentrant {
+        claimProfit(msg.sender, _investmentId);
+    }
+
+    function withdraw(uint256 _amount) external nonReentrant onlyRegistered notBlacklisted {
+        User storage user = users[msg.sender];
+        require(user.availableBalance >= _amount, "Insufficient balance");
+
+        user.availableBalance -= _amount;
+        user.totalWithdrawn += _amount;
+
+        require(usdtToken.transfer(msg.sender, _amount), "Transfer failed");
+
+        emit Withdrawn(msg.sender, _amount);
+    }
+
+    // V8: NEW FUNCTION - Handle auto-reinvestment with pending storage
+    /**
+     * @dev Smart reinvestment logic that accumulates partial amounts
+     * Example: $5 investment → $1.25 profit → 20% reinvest = $0.25
+     * After 20 cycles: $0.25 * 20 = $5 → Auto-invests when ≥ plan MIN_DEPOSIT
+     */
+    function _handleAutoReinvestment(address _user, uint256 _amount) private {
+        User storage user = users[_user];
+
+        // Add to pending reinvestment
+        uint256 totalPending = user.pendingReinvestment + _amount;
+
+        // Find the first active plan that accepts this amount
+        uint256 suitablePlanId = type(uint256).max;
+        for (uint256 i = 0; i < investmentPlans.length; i++) {
+            InvestmentPlan storage plan = investmentPlans[i];
+            if (plan.active && totalPending >= plan.minDeposit && totalPending <= plan.maxDeposit) {
+                suitablePlanId = i;
+                break;
+            }
+        }
+
+        // Check if we found a suitable plan
+        if (suitablePlanId != type(uint256).max) {
+            // We have enough! Create new investment with pending amount
+            uint256 investAmount = totalPending;
+            InvestmentPlan storage plan = investmentPlans[suitablePlanId];
+
+            // Limit to plan maxDeposit if necessary
+            if (investAmount > plan.maxDeposit) {
+                investAmount = plan.maxDeposit;
+                // Keep the excess in pending
+                user.pendingReinvestment = totalPending - plan.maxDeposit;
+            } else {
+                // Use all pending amount
+                user.pendingReinvestment = 0;
+            }
+
+            // Create new investment (this is internal, no USDT transfer needed)
+            _autoReinvest(_user, suitablePlanId, investAmount);
+
+            emit PendingReinvestmentTriggered(_user, investAmount, user.investments.length - 1);
+        } else {
+            // Not enough yet for any plan, store for later
+            user.pendingReinvestment = totalPending;
+            emit PendingReinvestmentStored(_user, _amount, totalPending);
+        }
+    }
+
+    function _autoReinvest(address _user, uint256 _planId, uint256 _amount) private {
+        User storage user = users[_user];
+        InvestmentPlan storage plan = investmentPlans[_planId];
+
+        require(user.availableBalance >= _amount, "Insufficient balance for auto-reinvest");
+        user.availableBalance -= _amount;
+
+        uint256 profit = (_amount * plan.profitPercentage) / 100;
+        uint256 endTime = block.timestamp + plan.duration;
+
+        user.investments.push(Investment({
+            planId: _planId,
+            amount: _amount,
+            startTime: block.timestamp,
+            endTime: endTime,
+            profit: profit,
+            completed: false,
+            claimed: false
+        }));
+
+        user.totalInvested += _amount;
+        totalReinvested += _amount;
+
+        _reserveFunds(profit, "Auto-reinvestment profit obligation");
+
+        uint256 investmentId = user.investments.length - 1;
+        emit InvestmentCreated(_user, _amount, investmentId, _planId);
+
+        _addToRecentInvestments(_user, _amount, block.timestamp, true);
+    }
+
+    // 🆕 V9: DIRECT BONUS TRANSFER - Bonuses are sent directly to referrer's wallet
+    function _processReferralRewards(address _user, uint256 _amount, uint256 _profit) private {
+        address currentReferrer = users[_user].referrer;
+
+        // 5% immediate bonus to direct referrer → TRANSFERRED DIRECTLY TO WALLET
+        if (currentReferrer != address(0)) {
+            User storage directReferrer = users[currentReferrer];
+            if (directReferrer.totalInvested >= investmentPlans[0].minDeposit) {
+                uint256 immediateBonus5Percent = (_profit * IMMEDIATE_BONUS) / 100;
+                if (immediateBonus5Percent > 0) {
+                    // 🆕 V9: Direct transfer to wallet instead of contract balance
+                    require(usdtToken.transfer(currentReferrer, immediateBonus5Percent), "Bonus transfer failed");
+
+                    // Still track for UI display
+                    directReferrer.referralRewards += immediateBonus5Percent;
+
+                    emit BonusTransferredToWallet(currentReferrer, _user, immediateBonus5Percent, 0);
+                }
+            }
+        }
+
+        // 5-level referral system → IMMEDIATE PORTION TRANSFERRED DIRECTLY
+        currentReferrer = users[_user].referrer;
+
+        for (uint256 level = 0; level < 5 && currentReferrer != address(0); level++) {
+            User storage referrerData = users[currentReferrer];
+
+            if (referrerData.totalInvested >= referralLevels[level].minPersonalDeposit) {
+                uint256 totalBonus = (_profit * referralLevels[level].percentage) / 100;
+                uint256 immediateAmount = (totalBonus * immediateBonusPercentage) / 100;  // 40%
+                uint256 deferredAmount = (totalBonus * deferredBonusPercentage) / 100;    // 60%
+
+                // Track bonus by level
+                referrerData.referralsByLevel[level].totalBonus += totalBonus;
+                referrerData.referralsByLevel[level].totalInvested += _amount;
+
+                // 🆕 V9: Transfer immediate portion directly to wallet (40%)
+                if (immediateAmount > 0) {
+                    require(usdtToken.transfer(currentReferrer, immediateAmount), "Bonus transfer failed");
+
+                    // Still track for UI display
+                    referrerData.referralRewards += immediateAmount;
+
+                    emit BonusTransferredToWallet(currentReferrer, _user, immediateAmount, level + 1);
+                }
+
+                // Deferred portion (60%) - stored in contract for later claim
+                if (deferredAmount > 0) {
+                    uint256 releaseTime = block.timestamp + investmentPlans[0].duration;
+                    _reserveFunds(deferredAmount, "Deferred referral bonus");
+
+                    referrerData.deferredBonuses.push(DeferredBonus({
+                        amount: deferredAmount,
+                        releaseTime: releaseTime,
+                        fromUser: _user,
+                        claimed: false
+                    }));
+
+                    emit DeferredBonusReleased(currentReferrer, deferredAmount);
+                }
+            }
+
+            currentReferrer = referrerData.referrer;
+        }
+    }
+
+    function _addReferralToLevel(address _referrer, address _newReferral) private {
+        // Determine level (0-4 for levels 1-5)
+        uint256 level = 0;
+        address current = users[_newReferral].referrer;
+
+        // Find which level this referrer is at relative to the referred user
+        while (current != address(0) && level < 5) {
+            if (current == _referrer) {
+                // Add to this level
+                users[_referrer].referralsByLevel[level].referrals.push(_newReferral);
+                return;
+            }
+            current = users[current].referrer;
+            level++;
+        }
+    }
+
+    function _reserveFunds(uint256 _amount, string memory _reason) private {
+        reservedFunds += _amount;
+        emit FundsReserved(_amount, _reason);
+    }
+
+    function _releaseFunds(uint256 _amount, string memory _reason) private {
+        require(reservedFunds >= _amount, "Insufficient reserved funds");
+        reservedFunds -= _amount;
+        emit FundsReleased(_amount, _reason);
+    }
+
+    function _addToRecentInvestments(address _user, uint256 _amount, uint256 _timestamp, bool _active) private {
+        if (recentInvestments.length >= MAX_RECENT_INVESTMENTS) {
+            // Remove oldest investment
+            for (uint256 i = 0; i < recentInvestments.length - 1; i++) {
+                recentInvestments[i] = recentInvestments[i + 1];
+            }
+            recentInvestments.pop();
+        }
+
+        recentInvestments.push(RecentInvestment({
+            user: _user,
+            amount: _amount,
+            timestamp: _timestamp,
+            active: _active
+        }));
+    }
+
+    function _updateTeamInvestments(address _referrer, uint256 _amount) private {
+        address current = _referrer;
+        uint256 depth = 0;
+
+        while (current != address(0) && depth < 5) {
+            User storage referrerData = users[current];
+            uint256 oldTeamInvestment = referrerData.teamInvestment;
+            referrerData.teamInvestment += _amount;
+
+            _processProgressiveBonus(current, oldTeamInvestment, referrerData.teamInvestment);
+
+            current = referrerData.referrer;
+            depth++;
+        }
+    }
+
+    function _processProgressiveBonus(address _user, uint256 _oldTeamInvestment, uint256 _newTeamInvestment) private {
+        uint256 oldBonuses = _oldTeamInvestment / PROGRESSIVE_THRESHOLD;
+        uint256 newBonuses = _newTeamInvestment / PROGRESSIVE_THRESHOLD;
+
+        if (newBonuses > oldBonuses) {
+            uint256 bonusAmount = (newBonuses - oldBonuses) * PROGRESSIVE_BONUS_AMOUNT;
+            users[_user].availableBalance += bonusAmount;
+        }
+    }
+
+    function _processRankBonus(address _user) private {
+        User storage user = users[_user];
+
+        for (uint256 i = 0; i < rankConfigs.length; i++) {
+            RankConfig memory rank = rankConfigs[i];
+
+            if (user.totalInvested >= rank.personalInvestment &&
+                user.teamInvestment >= rank.teamThreshold &&
+                user.completedCycles >= rank.minCycles &&
+                user.currentRank <= i) {
+
+                if (user.currentRank < i + 1) {
+                    user.currentRank = i + 1;
+                    user.availableBalance += rank.bonus;
+                }
+            }
+        }
+    }
+
+    // ========== V8: FAKE USERS & MODERATION ==========
+
+    function createFakeUser(address _user, address _referrer, uint256 _initialBalance) external onlyAdmins {
+        require(!registered[_user], "User already registered");
+        require(_referrer != _user, "Cannot refer self");
+
+        if (_referrer != address(0) && registered[_referrer]) {
+            users[_user].referrer = _referrer;
+            users[_referrer].referrals.push(_user);
+            _addReferralToLevel(_referrer, _user);
+        }
+
+        users[_user].availableBalance = _initialBalance;
+        registered[_user] = true;
+        isFakeUser[_user] = true;
+        usersList.push(_user);
+        totalUsers++;
+        totalFakeUsers++;
+
+        emit FakeUserCreated(_user, _referrer, _initialBalance);
+    }
+
+    function creditUserBalance(address _user, uint256 _amount, string memory _reason) external onlyAdmins {
+        require(registered[_user], "User not registered");
+        users[_user].availableBalance += _amount;
+        emit UserBalanceCredited(_user, _amount, _reason);
+    }
+
+    function blacklistUser(address _user, string memory _reason) external onlyAdmins {
+        blacklisted[_user] = true;
+        blacklistReason[_user] = _reason;
+        emit UserBlacklisted(_user, _reason);
+    }
+
+    function penalizeUser(address _user, uint256 _amount, string memory _reason) external onlyAdmins {
+        require(registered[_user], "User not registered");
+        require(users[_user].availableBalance >= _amount, "Insufficient balance");
+
+        users[_user].availableBalance -= _amount;
+        penaltyAmount[_user] += _amount;
+
+        emit UserPenalized(_user, _amount, _reason);
+    }
+
+    // ========== VIEW FUNCTIONS ==========
+
+    function getUserInfo(address _user) external view returns (
+        address referrer,
+        uint256 totalInvested,
+        uint256 totalWithdrawn,
+        uint256 availableBalance,
+        uint256 teamInvestment,
+        uint256 completedCycles,
+        uint256 currentRank,
+        uint256 referralsCount,
+        uint256 pendingReinvestment,
+        uint256 referralRewards,  // 🆕 V9: Total referral rewards earned
+        uint256 totalEarned        // 🆕 V9: Total profits earned from claimed investments
+    ) {
+        User storage user = users[_user];
+
+        // Calculate totalEarned from claimed investments
+        uint256 earned = 0;
+        for (uint256 i = 0; i < user.investments.length; i++) {
+            if (user.investments[i].claimed) {
+                earned += user.investments[i].profit;
+            }
+        }
+
+        return (
+            user.referrer,
+            user.totalInvested,
+            user.totalWithdrawn,
+            user.availableBalance,
+            user.teamInvestment,
+            user.completedCycles,
+            user.currentRank,
+            user.referrals.length,
+            user.pendingReinvestment,
+            user.referralRewards,  // 🆕 V9
+            earned                  // 🆕 V9
+        );
+    }
+
+    function getUserInvestments(address _user) external view returns (
+        uint256[] memory planIds,
+        uint256[] memory amounts,
+        uint256[] memory startTimes,
+        uint256[] memory endTimes,
+        uint256[] memory profits,
+        bool[] memory completeds,
+        bool[] memory claimeds
+    ) {
+        User storage user = users[_user];
+        uint256 length = user.investments.length;
+
+        planIds = new uint256[](length);
+        amounts = new uint256[](length);
+        startTimes = new uint256[](length);
+        endTimes = new uint256[](length);
+        profits = new uint256[](length);
+        completeds = new bool[](length);
+        claimeds = new bool[](length);
+
+        for (uint256 i = 0; i < length; i++) {
+            Investment storage inv = user.investments[i];
+            planIds[i] = inv.planId;
+            amounts[i] = inv.amount;
+            startTimes[i] = inv.startTime;
+            endTimes[i] = inv.endTime;
+            profits[i] = inv.profit;
+            completeds[i] = inv.completed;
+            claimeds[i] = inv.claimed;
+        }
+    }
+
+    function getUserReferrals(address _user) external view returns (address[] memory) {
+        return users[_user].referrals;
+    }
+
+    function getAllReferralLevels(address _user) external view returns (
+        uint256[5] memory referralCounts,
+        uint256[5] memory totalBonuses,
+        uint256[5] memory totalInvestedByLevel
+    ) {
+        User storage user = users[_user];
+
+        for (uint256 i = 0; i < 5; i++) {
+            referralCounts[i] = user.referralsByLevel[i].referrals.length;
+            totalBonuses[i] = user.referralsByLevel[i].totalBonus;
+            totalInvestedByLevel[i] = user.referralsByLevel[i].totalInvested;
+        }
+    }
+
+    function getRecentInvestments() external view returns (
+        address[] memory investors,
+        uint256[] memory amounts,
+        uint256[] memory timestamps,
+        bool[] memory actives
+    ) {
+        uint256 length = recentInvestments.length;
+
+        investors = new address[](length);
+        amounts = new uint256[](length);
+        timestamps = new uint256[](length);
+        actives = new bool[](length);
+
+        for (uint256 i = 0; i < length; i++) {
+            investors[i] = recentInvestments[i].user;
+            amounts[i] = recentInvestments[i].amount;
+            timestamps[i] = recentInvestments[i].timestamp;
+            actives[i] = recentInvestments[i].active;
+        }
+    }
+
+    // ========== ADMIN FUNCTIONS ==========
+
+    function togglePause() external onlyOwner {
+        paused = !paused;
+    }
+
+    function addAdmin(address _admin) external onlyOwner {
+        isAdmin[_admin] = true;
+    }
+
+    function removeAdmin(address _admin) external onlyOwner {
+        isAdmin[_admin] = false;
+    }
+
+    function emergencyWithdraw() external onlyOwner {
+        uint256 balance = usdtToken.balanceOf(address(this));
+        require(usdtToken.transfer(owner(), balance), "Transfer failed");
+    }
+
+    function _canSetOwner() internal view virtual override returns (bool) {
+        return msg.sender == owner();
+    }
+
+    function getContractStats() external view returns (
+        uint256 totalUsersCount,
+        uint256 totalDepositedAmount,
+        uint256 totalWithdrawnAmount,
+        uint256 contractBalanceAmount
+    ) {
+        return (
+            totalUsers,
+            totalDeposited,
+            0, // totalWithdrawn not tracked separately
+            usdtToken.balanceOf(address(this))
+        );
+    }
+}
